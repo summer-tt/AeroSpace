@@ -227,7 +227,7 @@ func tomlAnyToOrderedJsonRecursive(
             return .array(json)
         default:
             if let value = OrderedJson.newScalarOrNil(any) { return value }
-            errors.append(.init(backtrace, "Unsupported TOML type: \(type(of: any))"))
+            errors.append(.init(backtrace, "Unsupported TOML type: \(type(of: any))", preventConfigReload: backtrace.isInWorkspaceFocusedBorder))
             return nil
     }
 }
@@ -462,6 +462,14 @@ struct ConfigBacktrace: CustomStringConvertible, Equatable {
     }
 
     var isRootKey: Bool { path.singleOrNil().map(\.isKey) == true }
+
+    // Matches errors raised before table parsing (e.g. unsupported TOML Float values).
+    var isInWorkspaceFocusedBorder: Bool {
+        guard path.count >= 3, path[0] == .key("workspace"), path[2] == .key("focused-border"),
+              case .key = path[1]
+        else { return false }
+        return true
+    }
 
     static func + (lhs: consuming Self, rhs: TomlBacktraceItem) -> Self {
         lhs.path += [rhs]

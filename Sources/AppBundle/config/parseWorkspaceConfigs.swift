@@ -5,6 +5,7 @@ struct WorkspaceConfig: Withable, Equatable, Sendable {
     var defaultRootContainerOrientation: DefaultContainerOrientation?
     var gaps: Gaps
     var initialTiling: InitialTilingConfig?
+    var focusedBorder: FocusedBorderConfig? = nil
 }
 
 struct InitialTilingConfig: Equatable, Sendable {
@@ -31,6 +32,7 @@ func parseWorkspaceConfigs(
         "default-root-container-orientation": Parser(\.defaultRootContainerOrientation, { parseDefaultContainerOrientation($0, $1).map(Optional.init) }),
         "gaps": Parser(\.gaps, { parseGaps($0, $1, &$2, inheriting: gaps) }),
         "initial-tiling": Parser(\.initialTiling, parseInitialTiling),
+        "focused-border": Parser(\.focusedBorder, parseFocusedBorder),
     ]
     let firstError = c.errors.count
     if table.isEmpty {

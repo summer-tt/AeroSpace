@@ -48,6 +48,7 @@ func runHeavyCompleteRefreshSession(
             SecureInputPanel.shared.refresh()
             try await normalizeLayoutReason()
             if shouldLayoutWorkspaces { try await layoutWorkspaces() }
+            try await FocusedBorder.refresh(nativeFocused: nativeFocused)
         }
     }
     switch res {
@@ -81,6 +82,10 @@ func runLightSession<T>(
         updateTrayText()
         SecureInputPanel.shared.refresh()
         if !event.isFocusFollowsMouse { try await layoutWorkspaces() }
+        // Hide stale decoration immediately. The native focus notification confirms the new target.
+        if !TrayMenuModel.shared.isEnabled || focusBefore != focusAfter || globalFocus.borderStyle(nativeFocused: nativeFocused) == nil {
+            FocusedBorder.hide()
+        }
         if focusBefore != focusAfter {
             focusAfter?.nativeFocus() // syncFocusToMacOs
         }

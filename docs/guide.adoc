@@ -778,6 +778,25 @@ outer.bottom = 24
   Ordinary floating windows keep their own frames. Fullscreen respects `--no-outer-gaps`.
 * This table does not make a workspace persistent or move windows between workspaces.
 
+==== Highlight the focused window
+
+The border is off by default. To highlight only the focused DeepSeek Harness window on workspace `2`, add:
+
+[source,toml]
+----
+[workspace."2".focused-border]
+enabled = true
+app-bundle-id = 'com.deepseek.harness'
+color = '#5E9EFF'
+width = 3
+----
+
+Omit `app-bundle-id` to match all applications on this workspace. Otherwise the bundle ID must match exactly.
+`color` accepts an sRGB `#RRGGBB` string and `width` accepts 1 to 32 whole points. The example shows their defaults.
+The rounded border draws outside the window and passes clicks through. It does not reserve space or change gaps.
+If the available gap is smaller than the width, the border may overlap adjacent windows or be clipped at the screen edge.
+Run `aerospace reload-config` to apply changes. Remove the table or set `enabled = false` to turn it off.
+
 ==== Tile selected windows on detection
 
 To enroll specific windows, add a rule to your existing <<on-window-detected-callback,window callbacks>>.

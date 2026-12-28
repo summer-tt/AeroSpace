@@ -1,16 +1,27 @@
 import Common
 
 extension Workspace {
+    @MainActor var resolvedGaps: ResolvedGaps {
+        ResolvedGaps(gaps: config.workspace[name]?.gaps ?? config.gaps, monitor: workspaceMonitorInfo)
+    }
+
+    @MainActor var visibleRectPaddedByOuterGaps: Rect {
+        workspaceMonitorInfo.visibleRectPaddedByOuterGaps(resolvedGaps)
+    }
+
     @MainActor var rootTilingContainer: TilingContainer {
         let containers = children.filterIsInstance(of: TilingContainer.self)
         switch containers.count {
             case 0:
-                let orientation: Orientation = switch config.defaultRootContainerOrientation {
+                let settings = config.workspace[name]
+                let direction = settings?.defaultRootContainerOrientation ?? config.defaultRootContainerOrientation
+                let orientation: Orientation = switch direction {
                     case .horizontal: .h
                     case .vertical: .v
                     case .auto: workspaceMonitorInfo.then { $0.width >= $0.height } ? .h : .v
                 }
-                return TilingContainer(parent: self, adaptiveWeight: 1, orientation, config.defaultRootContainerLayout, index: INDEX_BIND_LAST)
+                let layout = settings?.defaultRootContainerLayout ?? config.defaultRootContainerLayout
+                return TilingContainer(parent: self, adaptiveWeight: 1, orientation, layout, index: INDEX_BIND_LAST)
             case 1:
                 return containers.singleOrNil().orDie()
             default:

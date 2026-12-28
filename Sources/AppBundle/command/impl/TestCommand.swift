@@ -3,7 +3,18 @@ import Common
 
 struct TestCommand: Command {
     let args: TestCmdArgs
+    private let regex: ResOrStr<CaseInsensitiveRegex>?
     /*conforms*/ let shouldResetClosedWindowsCache: Bool = false
+
+    init(args: TestCmdArgs) {
+        self.args = args
+        // Config callbacks reuse their commands. Preserve the original run-time error for invalid patterns.
+        if case .initialized(.matchesRegex) = args.infixOperator, case .initialized(let pattern) = args.rhs {
+            regex = CaseInsensitiveRegex.new(pattern)
+        } else {
+            regex = nil
+        }
+    }
 
     func run(_ env: CmdEnv, _ io: CmdIo) async -> ConditionalExitCode {
         guard let target = args.resolveTargetOrReportError(env, io) else { return .fail }
@@ -44,7 +55,7 @@ struct TestCommand: Command {
             case (.string(let lhs), .equals):
                 .success(lhs == rhs)
             case (.string(let lhs), .matchesRegex):
-                CaseInsensitiveRegex.new(rhs).map { rhs in lhs.contains(caseInsensitiveRegex: rhs) }
+                regex.orDie().map { rhs in lhs.contains(caseInsensitiveRegex: rhs) }
         }
 
         return switch result {

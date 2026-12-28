@@ -13,7 +13,10 @@ final class Monitor: TreeNode, NonLeafTreeNodeObject {
     }
 
     override func getWeight(_ targetOrientation: Orientation) -> CGFloat {
-        info.visibleRectPaddedByOuterGaps.getDimension(targetOrientation)
+        // Reading a weight must not create a workspace during monitor rearrangement.
+        let name = (children.first as? WorkspacesContainer)?.visibleWorkspaceNameOrStale
+        let gaps = name.flatMap { config.workspace[$0]?.gaps } ?? config.gaps
+        return info.visibleRectPaddedByOuterGaps(ResolvedGaps(gaps: gaps, monitor: info)).getDimension(targetOrientation)
     }
 
     override func setWeight(_ targetOrientation: Orientation, _ newValue: CGFloat) {

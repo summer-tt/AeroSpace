@@ -5,11 +5,12 @@ extension Workspace {
     @MainActor
     func layoutWorkspace() async throws { // todo revisit API
         if isEffectivelyEmpty { return }
-        let rect = workspaceMonitorInfo.visibleRectPaddedByOuterGaps
+        let context = LayoutContext(self)
+        let rect = context.availableRect
         // If monitors are aligned vertically and the monitor below has smaller width, then macOS may not allow the
         // window on the upper monitor to take full width. rect.height - 1 resolves this problem
         // But I also faced this problem in monitors horizontal configuration. ¯\_(ツ)_/¯
-        try await layoutRecursive(rect.topLeftCorner, width: rect.width, height: rect.height - 1, virtual: rect, LayoutContext(self))
+        try await layoutRecursive(rect.topLeftCorner, width: rect.width, height: rect.height - 1, virtual: rect, context)
     }
 }
 
@@ -68,11 +69,14 @@ extension TreeNode {
 private struct LayoutContext {
     let workspace: Workspace
     let resolvedGaps: ResolvedGaps
+    let availableRect: Rect
 
     @MainActor
     init(_ workspace: Workspace) {
         self.workspace = workspace
-        self.resolvedGaps = ResolvedGaps(gaps: config.gaps, monitor: workspace.workspaceMonitorInfo)
+        let gaps = workspace.resolvedGaps
+        self.resolvedGaps = gaps
+        self.availableRect = workspace.workspaceMonitorInfo.visibleRectPaddedByOuterGaps(gaps)
     }
 }
 
@@ -107,7 +111,7 @@ extension Window {
     fileprivate func layoutFullscreen(_ context: LayoutContext) {
         let monitorRect = noOuterGapsInFullscreen
             ? context.workspace.workspaceMonitorInfo.visibleRect
-            : context.workspace.workspaceMonitorInfo.visibleRectPaddedByOuterGaps
+            : context.availableRect
         setAxFrame(monitorRect.topLeftCorner, CGSize(width: monitorRect.width, height: monitorRect.height))
     }
 }

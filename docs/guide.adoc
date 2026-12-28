@@ -745,6 +745,77 @@ When you switch to an empty workspace, AeroSpace puts the workspace on an assign
 * AeroSpace model is more consistent (it works the same for empty workspaces and non-empty workspaces)
 ====
 
+[#workspace-settings]
+=== Per-workspace defaults and gaps
+
+Use an exact workspace name, quoted if it contains a dot.
+The following example affects workspace `2` only. It works with both config versions.
+Keep your global options above the TOML tables.
+
+[source,toml]
+----
+[workspace."2"]
+default-root-container-layout = 'tiles'
+default-root-container-orientation = 'horizontal'
+
+[workspace."2".gaps]
+inner.horizontal = 16
+inner.vertical = 0
+outer.left = 12
+outer.right = 12
+outer.top = 16
+outer.bottom = 24
+----
+
+* New root containers use the configured layout (`tiles` or `accordion`) and orientation (`horizontal`, `vertical`, or `auto`).
+  An explicit layout takes precedence over automatic layout selection at startup. Restoring saved state takes precedence over defaults.
+  Reloading or switching workspaces preserves the current tree, manual layout changes and unequal window weights.
+* Each omitted field inherits its global value. An explicit zero overrides a global gap.
+  For example, `inner.horizontal = [{ monitor.main = 16 }, 12]` replaces the entire global horizontal rule.
+  The first matching monitor wins, otherwise the final number applies. Moving the workspace changes which monitor is evaluated.
+* Reloading updates gaps on the next layout pass. Outer gaps inset the usable screen area.
+  Inner gaps separate adjacent tiles. Accordion continues to use `accordion-padding`.
+  Ordinary floating windows keep their own frames. Fullscreen respects `--no-outer-gaps`.
+* This table does not make a workspace persistent or move windows between workspaces.
+
+==== Tile selected windows on detection
+
+To enroll specific windows, add a rule to your existing <<on-window-detected-callback,window callbacks>>.
+Replace the example bundle ID and anchored title pattern with verified values that exclude dialogs and auxiliary windows.
+Place exceptions first and this rule before a general floating rule. If an earlier assignment must run first,
+set `check-further-callbacks = true` on that assignment. The first successful match normally stops processing.
+
+[source,toml]
+----
+[[on-window-detected]]
+if = 'test %{workspace} = 2 && test %{app-bundle-id} = org.example.Editor && test %{window-title} ~= ^Editor-Main$'
+run = 'layout tiling'
+----
+
+The rule checks workspace membership at detection time. A later title change, manual move, or ordinary reload does not replay it.
+If a main window has no stable distinguishing title, avoid a broad match that would also tile tools or preferences.
+
+==== Opt in to a single conversion of existing floating windows
+
+Verify the candidates before enabling this option. Manually floated windows with the same attributes are indistinguishable.
+The example is disabled so it is safe to copy. Set `enabled = true` only after checking every match.
+
+[source,toml]
+----
+[workspace."2".initial-tiling]
+enabled = false
+migration-id = 'editor-main-v1'
+app-bundle-id = 'org.example.Editor'
+window-title-regex-substring = '^Editor-Main$'
+----
+
+The first successful, non-dry reload or startup after state restoration attempts this conversion.
+Only eligible normal floating windows in the named workspace with the exact bundle ID and a matching title are considered.
+The case-insensitive pattern must not match an empty string. No other detection callbacks are replayed.
+The application records the workspace and migration ID in its Application Support directory before converting windows.
+Completed IDs never repeat. An interrupted attempt, partial failure, or empty selection leaves the ID reserved and reports a warning.
+Remove or disable the table after use. To retry, review the remaining candidates and explicitly choose a new ID.
+
 [#assign-workspaces-to-monitors]
 === Assign workspaces to monitors
 

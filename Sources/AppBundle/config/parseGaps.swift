@@ -82,11 +82,6 @@ struct ResolvedGaps {
     }
 }
 
-private let gapsParser: [String: any ParserProtocol<Gaps>] = [
-    "inner": Parser(\.inner, parseInner),
-    "outer": Parser(\.outer, parseOuter),
-]
-
 private let innerParser: [String: any ParserProtocol<Gaps.Inner>] = [
     "vertical": Parser(\.vertical, parseIntDynamicValue),
     "horizontal": Parser(\.horizontal, parseIntDynamicValue),
@@ -104,13 +99,14 @@ private func parseIntDynamicValue(_ raw: OrderedJson, _ backtrace: ConfigBacktra
 }
 
 func parseGaps(_ raw: OrderedJson, _ backtrace: ConfigBacktrace, _ c: inout ConfigParserContext) -> Gaps {
-    parseNonEmptyTable(raw, .zero, gapsParser, backtrace, &c)
+    parseGaps(raw, backtrace, &c, inheriting: .zero)
 }
 
-func parseInner(_ raw: OrderedJson, _ backtrace: ConfigBacktrace, _ c: inout ConfigParserContext) -> Gaps.Inner {
-    parseNonEmptyTable(raw, Gaps.Inner.zero, innerParser, backtrace, &c)
-}
-
-func parseOuter(_ raw: OrderedJson, _ backtrace: ConfigBacktrace, _ c: inout ConfigParserContext) -> Gaps.Outer {
-    parseNonEmptyTable(raw, Gaps.Outer.zero, outerParser, backtrace, &c)
+func parseGaps(_ raw: OrderedJson, _ backtrace: ConfigBacktrace, _ c: inout ConfigParserContext, inheriting base: Gaps) -> Gaps {
+    // Seed both nested tables so omitted fields inherit their full per-monitor rules, including explicit zeros.
+    let fields: [String: any ParserProtocol<Gaps>] = [
+        "inner": Parser(\.inner, { parseNonEmptyTable($0, base.inner, innerParser, $1, &$2) }),
+        "outer": Parser(\.outer, { parseNonEmptyTable($0, base.outer, outerParser, $1, &$2) }),
+    ]
+    return parseNonEmptyTable(raw, base, fields, backtrace, &c)
 }

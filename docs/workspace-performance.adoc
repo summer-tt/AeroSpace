@@ -1,0 +1,43 @@
+= Workspace layout performance checks
+
+Use Release builds on the same Mac with the same display arrangement, refresh rate, applications and window counts.
+Keep a record of the installed version for context. Compare the candidate against the upstream production code with only the test fixture and benchmark added.
+Do not use CLI round-trip time as input-to-display latency.
+
+== In-process benchmark
+
+Run the first command at the benchmark-only commit and the next two at the candidate commit.
+Store the logs outside the checkout. Use the project's normal build prerequisites for both revisions.
+
+[source,sh]
+----
+AEROSPACE_LAYOUT_BASELINE=1 AEROSPACE_LAYOUT_BENCHMARK=1 swift test -c release --filter WorkspaceLayoutPerformanceTest > /tmp/aerospace-baseline.log
+AEROSPACE_LAYOUT_BENCHMARK=1 swift test -c release --filter WorkspaceLayoutPerformanceTest > /tmp/aerospace-candidate.log
+python3 script/workspace-tests/compare_layout.py /tmp/aerospace-baseline.log /tmp/aerospace-candidate.log
+----
+
+The fixture simulates window frame writes and the display. Measure 3, 10, 30 and 50 windows, warm up 50 passes, then collect 1,000 samples per case.
+Compare the global control, one override, 100 configured workspaces and monitor matching against the same window count.
+Repeat runs to quantify variation. Inspect the raw maximum and significant outliers. The synthetic benchmark covers layout computation only.
+
+== Interactive acceptance
+
+Use Instruments and a display trace or high-speed capture to distinguish command dispatch, layout computation, AX calls and presentation.
+Measure 1,000 repetitions each of focus, workspace switches and width changes, plus 100 reloads.
+Include window open/close, manual Accordion, multiple monitors and hot-plugging where available.
+Report the actual sample counts, P50/P95/P99, maximum, host and build revisions. Record unmeasured cases explicitly.
+
+[cols="3,1,1",options="header"]
+|===
+|Operation |P95 target (ms) |P95 added budget (ms)
+|Focus |8.3 |0.1
+|Switch workspace, resize, move a window, switch layout, close |16.7 |0.2
+|Detect and arrange a new window, move workspace across displays |33.3 |0.5
+|Ordinary config reload |100 |5
+|===
+
+Check for regressions above 2% at P50, 5% at P95, and 10% at P99 on frequent operations.
+For noisy measurements, repeat paired trials and report uncertainty alongside absolute differences before drawing conclusions.
+Confirm no additional AX calls in ordinary layout, no new timers, polling, external commands or file access in the layout loop.
+Measure ten minutes idle with a CPU increase budget of 0.1 percentage points and typical resident memory increase of 1 MiB.
+Measure the opt-in initial conversion separately from ordinary reloads. Investigate material regressions before deployment.

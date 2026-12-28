@@ -120,6 +120,7 @@ struct Parser<S: Withable, T>: ParserProtocol {
 private let keyMappingConfigRootKey = "key-mapping"
 private let configVersionConfigRootKey = "config-version"
 private let modeConfigRootKey = "mode"
+private let workspaceConfigRootKey = "workspace"
 private let persistentWorkspacesKey = "persistent-workspaces"
 
 // For every new config option you add, think:
@@ -155,6 +156,7 @@ private let configParser: [String: any ParserProtocol<Config>] = [
     modeConfigRootKey: Parser(\.modes, skipParsing(Config().modes)), // Parsed manually
 
     "gaps": Parser(\.gaps, parseGaps),
+    workspaceConfigRootKey: Parser(\.workspace, skipParsing(Config().workspace)), // Parsed after global gaps
     "focus-follows-mouse": Parser(\.focusFollowsMouse, parseFocusFollowsMouse),
     "workspace-to-monitor-force-assignment": Parser(\.workspaceToMonitorForceAssignment, parseWorkspaceToMonitorAssignment),
     "on-window-detected": Parser(\.onWindowDetected, parseOnWindowDetectedArray),
@@ -265,6 +267,10 @@ struct ParseConfigResult {
 
     var config = rawTable.parseTable(Config(), configParser, .emptyRoot, &c, allowEmpty: true)
     config.configVersion = configVersion
+
+    if let raw = rawTable[workspaceConfigRootKey] {
+        config.workspace = parseWorkspaceConfigs(raw, .rootKey(workspaceConfigRootKey), &c, inheriting: config.gaps)
+    }
 
     if let mapping = rawTable[keyMappingConfigRootKey].flatMap({ parseKeyMapping($0, .rootKey(keyMappingConfigRootKey), &c) }) {
         config.keyMapping = mapping
@@ -390,7 +396,7 @@ private func parseStartupRootContainerLayout(_ raw: OrderedJson, _ backtrace: Co
         .map { _ in () }
 }
 
-private func parseLayout(_ raw: OrderedJson, _ backtrace: ConfigBacktrace) -> ResOrConfigParseDiagnostic<Layout> {
+func parseLayout(_ raw: OrderedJson, _ backtrace: ConfigBacktrace) -> ResOrConfigParseDiagnostic<Layout> {
     parseString(raw, backtrace)
         .flatMap { $0.parseLayout().toResult(.init(backtrace, "Can't parse layout '\($0)'")) }
 }
@@ -416,7 +422,7 @@ private func parseArrayOfStrings(_ raw: OrderedJson, _ backtrace: ConfigBacktrac
         }
 }
 
-private func parseDefaultContainerOrientation(_ raw: OrderedJson, _ backtrace: ConfigBacktrace) -> ResOrConfigParseDiagnostic<DefaultContainerOrientation> {
+func parseDefaultContainerOrientation(_ raw: OrderedJson, _ backtrace: ConfigBacktrace) -> ResOrConfigParseDiagnostic<DefaultContainerOrientation> {
     parseString(raw, backtrace).flatMap {
         DefaultContainerOrientation(rawValue: $0)
             .toResult(.init(backtrace, "Can't parse default container orientation '\($0)'"))

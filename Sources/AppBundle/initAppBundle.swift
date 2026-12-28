@@ -16,7 +16,7 @@ import Foundation
         }
 
         await bootstrapConfig_nonCancellable()
-        _ = await reloadConfig_nonCancellable()
+        let startupConfig = await reloadConfig_nonCancellable(migrateExistingWindows: false)
         unsafe _experimentalNativeTabs = config.experimentalNativeTabs
 
         let persistedWorld = loadPersistedWorld()
@@ -39,15 +39,16 @@ import Foundation
             if let persistedWorld {
                 try await persistedWorld.restore()
             } else {
-                smartLayoutAtStartup()
+                smartLayoutAtStartup(globalFocus.workspace)
             }
+            if startupConfig.isOk { await applyInitialTiling() }
             _ = await config.afterStartupCommand.run(.defaultEnv, .emptyStdin)
         }
     }
 }
 
 @MainActor private func bootstrapConfig_nonCancellable() async {
-    let result = await reloadConfig_nonCancellable(forceConfigUrl: defaultConfigUrl)
+    let result = await reloadConfig_nonCancellable(forceConfigUrl: defaultConfigUrl, migrateExistingWindows: false)
     let msg = """
         Can't load default config. Your installation is probably corrupted.
         Please don't modify \(defaultConfigUrl.description.singleQuoted)
@@ -58,8 +59,8 @@ import Foundation
 }
 
 @MainActor
-private func smartLayoutAtStartup() {
-    let workspace = globalFocus.workspace
+func smartLayoutAtStartup(_ workspace: Workspace) {
+    guard config.workspace[workspace.name]?.defaultRootContainerLayout == nil else { return }
     let root = workspace.rootTilingContainer
     switch root.children.count <= 3 {
         case true: root.layout = .tiles

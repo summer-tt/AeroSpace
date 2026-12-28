@@ -26,6 +26,7 @@ struct ReloadConfigResult {
 @MainActor func reloadConfig_nonCancellable(
     args: ReloadConfigCmdArgs = ReloadConfigCmdArgs(rawArgs: []),
     forceConfigUrl: URL? = nil,
+    migrateExistingWindows: Bool = true,
 ) async -> ReloadConfigResult {
     let result = readConfig(forceConfigUrl: forceConfigUrl)
     let parseResult = result.parseConfigResult
@@ -57,6 +58,16 @@ struct ReloadConfigResult {
         syncStartAtLogin()
         syncFocusFollowsMouse(config)
         syncConfigFileWatcher()
+        if migrateExistingWindows && errors.isEmpty && !(warningsAsErrors && containsWarnings) {
+            let migrationWarnings = await initialTilingWarnings()
+            if !migrationWarnings.isEmpty {
+                warnings += migrationWarnings
+                TrayMenuModel.shared.lastReloadConfigContainedWarnings = true
+                if !args.noGui {
+                    MessageModel.shared.message = Message(body: warnings.joined(separator: "\n"), containsWarnings: true)
+                }
+            }
+        }
     }
 
     if warningsAsErrors {

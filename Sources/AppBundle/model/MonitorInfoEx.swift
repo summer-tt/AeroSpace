@@ -1,8 +1,7 @@
 extension MonitorInfo {
     @MainActor
-    var visibleRectPaddedByOuterGaps: Rect {
+    func visibleRectPaddedByOuterGaps(_ gaps: ResolvedGaps) -> Rect {
         let topLeft = visibleRect.topLeftCorner
-        let gaps = ResolvedGaps(gaps: config.gaps, monitor: self)
         return Rect(
             topLeftX: topLeft.x + gaps.outer.left.toDouble(),
             topLeftY: topLeft.y + gaps.outer.top.toDouble(),

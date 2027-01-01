@@ -124,23 +124,85 @@ extension TilingContainer {
 
         let inhabitedChildren = inhabitedChildren
 
-        guard let delta = ((orientation == .h ? width : height) - CGFloat(inhabitedChildren.sumOfDouble { $0.getWeight(orientation) }))
-            .div(inhabitedChildren.count) else { return }
-
+        let count = inhabitedChildren.count
+        let available: CGFloat = orientation == .h ? width : height
+        let rawGap: CGFloat = CGFloat(context.resolvedGaps.inner.get(orientation))
+        let maxGap: CGFloat
+        if count > 1 && available.isFinite {
+            maxGap = max(CGFloat(0), (available - CGFloat(count)) / CGFloat(count - 1))
+        } else {
+            maxGap = 0
+        }
+        let effectiveGap: CGFloat = min(rawGap, maxGap)
         let lastIndex = inhabitedChildren.indices.last
+        func gap(at i: Int) -> CGFloat {
+            effectiveGap - (i == 0 ? effectiveGap / 2 : 0) - (i == lastIndex ? effectiveGap / 2 : 0)
+        }
+
+        let weights: [CGFloat] = inhabitedChildren.map { $0.getWeight(orientation) }
+        let total: CGFloat = weights.reduce(CGFloat(0)) { $0 + $1 }
+        guard let delta: CGFloat = (available - total).div(count) else { return }
+
+        let normalFits: Bool = weights.enumerated().allSatisfy { (i, weight) in
+            let adjusted: CGFloat = weight + delta
+            return adjusted.isFinite && adjusted > 0 && adjusted - gap(at: i) >= 1
+        }
+        let fallback: (base: CGFloat, extra: CGFloat, shareTotal: CGFloat)?
+        if !normalFits {
+            let spaceForTiles: CGFloat = available - effectiveGap * CGFloat(max(0, count - 1))
+            let validTotal: CGFloat = weights.reduce(CGFloat(0)) { sum, weight in
+                if weight.isFinite && weight > 0 {
+                    return sum + weight
+                }
+                return sum
+            }
+            let shareTotal: CGFloat
+            if validTotal.isFinite && validTotal > 0 {
+                shareTotal = validTotal
+            } else {
+                shareTotal = 0
+            }
+            if spaceForTiles.isFinite && spaceForTiles >= CGFloat(count) {
+                fallback = (base: 1, extra: spaceForTiles - CGFloat(count), shareTotal: shareTotal)
+            } else {
+                let extra: CGFloat
+                if spaceForTiles.isFinite {
+                    extra = max(CGFloat(0), spaceForTiles)
+                } else {
+                    extra = 0
+                }
+                fallback = (base: 0, extra: extra, shareTotal: shareTotal)
+            }
+        } else {
+            fallback = nil
+        }
+
         for (i, child) in inhabitedChildren.enumerated() {
-            child.setWeight(orientation, child.getWeight(orientation) + delta)
-            let rawGap = context.resolvedGaps.inner.get(orientation).toDouble()
-            // Gaps. Consider 4 cases:
-            // 1. Multiple children. Layout first child
-            // 2. Multiple children. Layout last child
-            // 3. Multiple children. Layout child in the middle
-            // 4. Single child   let rawGap = gaps.inner.get(orientation).toDouble()
-            let gap = rawGap - (i == 0 ? rawGap / 2 : 0) - (i == lastIndex ? rawGap / 2 : 0)
+            let childGap = gap(at: i)
+            let weight: CGFloat
+            if let fallback = fallback {
+                let rawWeight = weights[i]
+                let share: CGFloat
+                if rawWeight.isFinite && rawWeight > 0 {
+                    share = rawWeight
+                } else {
+                    share = 0
+                }
+                let fraction: CGFloat
+                if fallback.shareTotal > 0 {
+                    fraction = share / fallback.shareTotal
+                } else {
+                    fraction = 1 / CGFloat(count)
+                }
+                weight = fallback.base + fallback.extra * fraction + childGap
+            } else {
+                weight = weights[i] + delta
+            }
+            child.setWeight(orientation, weight)
             try await child.layoutRecursive(
-                i == 0 ? point : point.addingOffset(orientation, rawGap / 2),
-                width: orientation == .h ? child.hWeight - gap : width,
-                height: orientation == .v ? child.vWeight - gap : height,
+                i == 0 ? point : point.addingOffset(orientation, effectiveGap / 2),
+                width: orientation == .h ? child.hWeight - childGap : width,
+                height: orientation == .v ? child.vWeight - childGap : height,
                 virtual: Rect(
                     topLeftX: virtualPoint.x,
                     topLeftY: virtualPoint.y,

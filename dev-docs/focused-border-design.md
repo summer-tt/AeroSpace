@@ -1,6 +1,6 @@
 # 活动窗口外框的事件驱动更新设计
 
-基线为 `feature/workspace-border` 的 `650df78b`。本文描述计划实现的行为，验收方法见[《外框实施方案》验收与恢复](focused-border-plan.md#验收与恢复)。
+基线为 `feature/workspace-border` 的 `650df78b`。`feature/border-events` 已实现方案 A，验收方法见[《外框实施方案》验收与恢复](focused-border-plan.md#验收与恢复)。
 
 ## 目标与边界
 

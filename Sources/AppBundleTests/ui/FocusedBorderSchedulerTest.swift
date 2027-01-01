@@ -366,6 +366,90 @@ struct FocusedBorderSchedulerTest {
         #expect(h.reads.count == 1)
     }
 
+    @Test func newerFocusQueryCompletionWinsAndOlderCompletionIsIgnored() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let b = h.window(native: 11)
+        let rectA = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+        let rectB = Rect(topLeftX: 20, topLeftY: 20, width: 400, height: 300)
+        let showA = RecordingBorderOutput.Event.show(windowNumber: 10, frame: appKitFrame(rectA), style: defaultBorderStyle)
+        let showB = RecordingBorderOutput.Event.show(windowNumber: 11, frame: appKitFrame(rectB), style: defaultBorderStyle)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rectA)
+        await h.waitForEventCount(1)
+
+        let oldQuery = h.scheduler.beginFocusQuery()
+        let newQuery = h.scheduler.beginFocusQuery()
+        h.scheduler.completeFocusQuery(newQuery, key: b.key)
+        await h.waitForReadCount(2)
+        await h.waitForEventCount(2)
+        h.scheduler.completeFocusQuery(oldQuery, key: nil)
+        await h.drain()
+        #expect(h.events == [showA, .hide])
+        #expect(h.reads.count == 2)
+
+        h.completeRead(1, rectB)
+        await h.waitForEventCount(3)
+        #expect(h.events == [showA, .hide, showB])
+
+        h.scheduler.completeFocusQuery(oldQuery, key: a.key)
+        await h.drain()
+        #expect(h.events == [showA, .hide, showB])
+        #expect(h.reads.count == 2)
+    }
+
+    @Test func olderFocusQueryCompletionCannotOverrideNewerCorrection() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10, globalFocused: true)
+        let b = h.window(native: 11)
+        let rectA = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+
+        let oldQuery = h.scheduler.beginFocusQuery()
+        let correction = h.scheduler.beginCorrection()
+        h.scheduler.completeCorrection(correction, nativeFocused: a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rectA)
+        await h.waitForEventCount(1)
+
+        h.scheduler.completeFocusQuery(oldQuery, key: b.key)
+        await h.drain()
+        #expect(h.events == [.show(windowNumber: 10, frame: appKitFrame(rectA), style: defaultBorderStyle)])
+        #expect(h.reads.count == 1)
+    }
+
+    @Test func correctionRecoversAfterFocusQueryReturnsNilForUnregisteredWindow() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10, globalFocused: true)
+        let rectA = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+        let rectA2 = Rect(topLeftX: 30, topLeftY: 40, width: 500, height: 350)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rectA)
+        await h.waitForEventCount(1)
+
+        let query = h.scheduler.beginFocusQuery()
+        h.scheduler.completeFocusQuery(query, key: nil)
+        await h.waitForEventCount(2)
+        #expect(h.events.last == .hide)
+
+        let correction = h.scheduler.beginCorrection()
+        h.scheduler.completeCorrection(correction, nativeFocused: a.key)
+        await h.waitForReadCount(2)
+        h.completeRead(1, rectA2)
+        await h.waitForEventCount(3)
+        #expect(h.events == [
+            .show(windowNumber: 10, frame: appKitFrame(rectA), style: defaultBorderStyle),
+            .hide,
+            .show(windowNumber: 10, frame: appKitFrame(rectA2), style: defaultBorderStyle),
+        ])
+    }
+
     @Test func staleFailureDoesNotTouchNewTarget() async {
         let h = BorderHarness()
         defer { h.cleanup() }

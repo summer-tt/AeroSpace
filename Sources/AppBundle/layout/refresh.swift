@@ -32,6 +32,7 @@ func runHeavyCompleteRefreshSession(
     let state = signposter.beginInterval(#function, "event: \(event) axTaskLocalAppThreadToken: \((axTaskLocalAppThreadToken?.idForDebug).prettyDescription)")
     defer { signposter.endInterval(#function, state) }
     if !TrayMenuModel.shared.isEnabled { return }
+    let borderCorrection = FocusedBorder.beginCorrection()
     let res = await Res {
         try await $refreshSessionEvent.withValue(event) {
             let nativeFocused = try await getNativeFocusedWindow(.cancellable)
@@ -48,7 +49,7 @@ func runHeavyCompleteRefreshSession(
             SecureInputPanel.shared.refresh()
             try await normalizeLayoutReason()
             if shouldLayoutWorkspaces { try await layoutWorkspaces() }
-            try await FocusedBorder.refresh(nativeFocused: nativeFocused)
+            FocusedBorder.completeCorrection(borderCorrection, nativeFocused: nativeFocused)
         }
     }
     switch res {
@@ -145,10 +146,19 @@ private func refresh() async throws {
     Workspace.garbageCollectUnusedWorkspaces()
 }
 
-func refreshObs(_: AXObserver, _: AXUIElement, notif: CFString, _: UnsafeMutableRawPointer?) {
+func refreshObs(_: AXObserver, ax: AXUIElement, notif: CFString, _: UnsafeMutableRawPointer?) {
     let notif = notif as String
+    let isFocusNotification = notif == kAXFocusedWindowChangedNotification || notif == kAXMainWindowChangedNotification
+    let isWindowInvalidationNotification = notif == kAXUIElementDestroyedNotification || notif == kAXWindowMiniaturizedNotification
+    let nativeWindowId = isWindowInvalidationNotification ? ax.containingNativeWindowId().valueOrNil() : nil
+    let pid = axTaskLocalAppThreadToken?.pid
     Task.startUnstructured { @MainActor in
         if !TrayMenuModel.shared.isEnabled { return }
+        if isFocusNotification {
+            FocusedBorder.focusMayHaveChanged()
+        } else if isWindowInvalidationNotification, let pid, let nativeWindowId {
+            FocusedBorder.invalidate(pid: pid, nativeWindowId: nativeWindowId)
+        }
         scheduleCancellableCompleteRefreshSession(.ax(notif))
     }
 }

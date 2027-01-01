@@ -10,10 +10,18 @@ enum GlobalObserver {
             return
         }
         let notifName = notification.name.rawValue
+        let pid = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
         Task.startUnstructured { @MainActor in
             if !TrayMenuModel.shared.isEnabled { return }
             if notifName == NSWorkspace.didActivateApplicationNotification.rawValue {
+                FocusedBorder.focusMayHaveChanged()
                 scheduleCancellableCompleteRefreshSession(.globalObserver(notifName), optimisticallyPreLayoutWorkspaces: true)
+            } else if notifName == NSWorkspace.didTerminateApplicationNotification.rawValue {
+                if let pid { FocusedBorder.invalidate(pid: pid) }
+                scheduleCancellableCompleteRefreshSession(.globalObserver(notifName))
+            } else if notifName == NSWorkspace.activeSpaceDidChangeNotification.rawValue {
+                FocusedBorder.invalidateAll()
+                scheduleCancellableCompleteRefreshSession(.globalObserver(notifName))
             } else {
                 scheduleCancellableCompleteRefreshSession(.globalObserver(notifName))
             }
@@ -22,8 +30,10 @@ enum GlobalObserver {
 
     private static func onHideApp(_ notification: Notification) {
         let notifName = notification.name.rawValue
+        let pid = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
         Task.startUnstructured { @MainActor in
             guard let token: RunSessionGuard = .isServerEnabled else { return }
+            if let pid { FocusedBorder.invalidate(pid: pid) }
             try await runLightSession(.globalObserver(notifName), token) {
                 if config.automaticallyUnhideMacosHiddenApps {
                     if let w = prevFocus?.windowOrNil,

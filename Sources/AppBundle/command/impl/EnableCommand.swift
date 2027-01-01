@@ -25,6 +25,7 @@ struct EnableCommand: Command {
 
         TrayMenuModel.shared.isEnabled = newState
         if newState {
+            FocusedBorder.focusMayHaveChanged()
             for workspace in Workspace.all {
                 for window in workspace.allLeafWindowsRecursive where window.isFloating {
                     window.lastFloatingSize = (try? await window.getAxSize(.nonCancellable)) ?? window.lastFloatingSize
@@ -32,6 +33,7 @@ struct EnableCommand: Command {
             }
             await activateMode_nonCancellable(mainModeId)
         } else {
+            FocusedBorder.invalidateAll()
             await activateMode_nonCancellable(nil)
         }
         return .succ

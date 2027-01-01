@@ -9,6 +9,9 @@ func resizedObs(_: AXObserver, ax: AXUIElement, notif: CFString, _: UnsafeMutabl
     let nativeWindowId = ax.containingNativeWindowId().valueOrNil()
     let pid = axTaskLocalAppThreadToken.orDie().pid
     Task.startUnstructured { @MainActor in
+        if let nativeWindowId {
+            FocusedBorder.geometryChanged(pid: pid, nativeWindowId: nativeWindowId)
+        }
         guard let token: RunSessionGuard = .isServerEnabled else { return }
         guard let nativeWindowId,
               let window = Window.get(byNativeId: nativeWindowId, pid: pid),

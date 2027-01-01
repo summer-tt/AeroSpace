@@ -144,6 +144,15 @@ final class MacApp: AbstractApp {
         return try await MacWindow.getOrRegister(windowId: getOrRegisterOpaqueWindowId(nativeWindowId), macApp: self)
     }
 
+    func getFocusedNativeWindowIdReadOnly(_ cm: CancellationMode) async throws -> UInt32? {
+        let nativeWindowId = try await thread?.runInLoop(cm) { [axApp] job in
+            try job.checkCancellation()
+            return axApp.threadGuarded.getIndividual(Ax.focusedWindowAttr).valueOrNil()?.windowId
+        }
+        guard let nativeWindowId else { return nil }
+        return nativeWindowId
+    }
+
     @MainActor func nativeFocus(_ windowId: OpaqueWindowId) {
         if serverArgs.isReadOnly { return }
         MacApp.focusJob?.cancel()

@@ -26,6 +26,12 @@ enum FocusedBorder {
         invalidateAll()
     }
 
+    static func overviewChanged(isActive: Bool) {
+        guard scheduler.overviewChanged(isActive: isActive) else { return }
+        focusQueryTask?.cancel()
+        focusQueryTask = nil
+    }
+
     static func invalidateAll() {
         focusQueryTask?.cancel()
         focusQueryTask = nil
@@ -35,6 +41,7 @@ enum FocusedBorder {
     static func focusMayHaveChanged() {
         focusQueryTask?.cancel()
         focusQueryTask = nil
+        guard !scheduler.isSuspended else { return }
         guard !isUnitTest,
               TrayMenuModel.shared.isEnabled,
               let frontmost = NSWorkspace.shared.frontmostApplication,
@@ -90,7 +97,7 @@ enum FocusedBorder {
         scheduler.completeCorrection(token, nativeFocused: key)
     }
 
-    private static func queryFocusedWindowKey() async -> FocusedBorderWindowKey? {
+    fileprivate static func queryFocusedWindowKey() async -> FocusedBorderWindowKey? {
         guard let frontmost = NSWorkspace.shared.frontmostApplication else { return nil }
         let pid = frontmost.processIdentifier
         guard pid != myPid, let app = MacApp.allAppsMap[pid] else { return nil }
@@ -116,8 +123,14 @@ enum FocusedBorder {
 @MainActor
 private final class FocusedBorderSchedulerEnvironmentImpl: FocusedBorderSchedulerEnvironment {
     var isEnabled: Bool { TrayMenuModel.shared.isEnabled }
+    var hasAnyFocusedBorder: Bool { config.workspace.values.contains { $0.focusedBorder != nil } }
     var frontmostPid: Int32? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     var mainMonitorHeight: CGFloat { mainMonitorInfo.height }
+
+    func queryFocusedWindowKey() async -> FocusedBorderWindowKey? {
+        guard !isUnitTest else { return nil }
+        return await FocusedBorder.queryFocusedWindowKey()
+    }
 
     func window(for key: FocusedBorderWindowKey) -> FocusedBorderWindowState? {
         guard !isUnitTest,
@@ -166,14 +179,14 @@ private final class FocusedBorderSchedulerEnvironmentImpl: FocusedBorderSchedule
 private final class FocusedBorderOutputImpl: FocusedBorderOutput {
     private var panel: FocusedBorderPanel?
 
-    func show(windowNumber: Int, frame: CGRect, style: FocusedBorderConfig) {
+    func show(windowNumber: Int, frame: CGRect, style: FocusedBorderConfig, fadeIn: Bool) {
         guard !isUnitTest else { return }
         let border = panel ?? FocusedBorderPanel()
         panel = border
-        border.show(windowNumber: windowNumber, frame: frame, style: style)
+        border.show(windowNumber: windowNumber, frame: frame, style: style, fadeIn: fadeIn)
     }
 
     func hide() {
-        if panel?.isVisible == true { panel?.orderOut(nil) }
+        panel?.hideBorder()
     }
 }

@@ -89,16 +89,80 @@ private final class ControlledAXRectReader {
 }
 
 @MainActor
+private final class ControlledFocusQueries {
+    private(set) var count = 0
+    private var script: [FocusedBorderWindowKey?] = []
+    private var scriptOffset = 0
+    private var isManual = false
+    private var isClosed = false
+    private var continuations: [CheckedContinuation<FocusedBorderWindowKey?, Never>?] = []
+
+    func setScript(_ keys: [FocusedBorderWindowKey?]) {
+        script = keys
+        scriptOffset = count
+        isManual = false
+    }
+
+    func setManual() {
+        isManual = true
+        script = []
+        scriptOffset = count
+    }
+
+    func query() async -> FocusedBorderWindowKey? {
+        if isClosed { return nil }
+        let index = count
+        count += 1
+        continuations.append(nil)
+        if !isManual {
+            let scriptIndex = index - scriptOffset
+            return script.indices.contains(scriptIndex) ? script[scriptIndex] : nil
+        }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<FocusedBorderWindowKey?, Never>) in
+            continuations[index] = continuation
+        }
+    }
+
+    func waitForQueryCount(_ expected: Int, sourceLocation: SourceLocation = #_sourceLocation) async {
+        await waitForCount(expected, sourceLocation: sourceLocation) { count }
+    }
+
+    func complete(_ index: Int, with key: FocusedBorderWindowKey?) {
+        guard continuations.indices.contains(index), let continuation = continuations[index] else {
+            Issue.record("No pending focus query at index \(index)")
+            return
+        }
+        continuations[index] = nil
+        continuation.resume(returning: key)
+    }
+
+    func close() {
+        isClosed = true
+        for index in continuations.indices {
+            if let continuation = continuations[index] {
+                continuation.resume(returning: nil)
+                continuations[index] = nil
+            }
+        }
+    }
+}
+
+@MainActor
 private final class RecordingBorderOutput: FocusedBorderOutput {
     enum Event: Equatable {
         case show(windowNumber: Int, frame: CGRect, style: FocusedBorderConfig)
+        case showWithFadeIn(windowNumber: Int, frame: CGRect, style: FocusedBorderConfig)
         case hide
     }
 
     private(set) var events: [Event] = []
 
-    func show(windowNumber: Int, frame: CGRect, style: FocusedBorderConfig) {
-        events.append(.show(windowNumber: windowNumber, frame: frame, style: style))
+    func show(windowNumber: Int, frame: CGRect, style: FocusedBorderConfig, fadeIn: Bool) {
+        if fadeIn {
+            events.append(.showWithFadeIn(windowNumber: windowNumber, frame: frame, style: style))
+        } else {
+            events.append(.show(windowNumber: windowNumber, frame: frame, style: style))
+        }
     }
 
     func hide() {
@@ -113,14 +177,20 @@ private final class RecordingBorderOutput: FocusedBorderOutput {
 @MainActor
 private final class FakeBorderEnvironment: FocusedBorderSchedulerEnvironment {
     var isEnabled = true
+    var hasAnyFocusedBorder = true
     var frontmostPid: Int32? = 1
     var mainMonitorHeight: CGFloat = 1000
     private(set) var windows: [FocusedBorderWindowKey: FocusedBorderWindowState] = [:]
     private var tokens: [FocusedBorderWindowKey: AnyObject] = [:]
     let reader = ControlledAXRectReader()
+    let focusQueries = ControlledFocusQueries()
 
     func window(for key: FocusedBorderWindowKey) -> FocusedBorderWindowState? {
         windows[key]
+    }
+
+    func queryFocusedWindowKey() async -> FocusedBorderWindowKey? {
+        await focusQueries.query()
     }
 
     func readAxRect(of state: FocusedBorderWindowState) async throws -> Rect? {
@@ -200,12 +270,20 @@ private final class BorderHarness {
     let output: RecordingBorderOutput
     let scheduler: FocusedBorderScheduler
 
-    init() {
+    init(
+        focusRecheckInterval: Duration = .milliseconds(1),
+        maxFocusChecks: Int = 4,
+    ) {
         let environment = FakeBorderEnvironment()
         let output = RecordingBorderOutput()
         self.environment = environment
         self.output = output
-        scheduler = FocusedBorderScheduler(environment: environment, output: output)
+        scheduler = FocusedBorderScheduler(
+            environment: environment,
+            output: output,
+            focusRecheckInterval: focusRecheckInterval,
+            maxFocusChecks: maxFocusChecks,
+        )
     }
 
     @discardableResult
@@ -233,6 +311,7 @@ private final class BorderHarness {
 
     var reads: [FocusedBorderWindowState] { environment.reader.requests }
     var events: [RecordingBorderOutput.Event] { output.events }
+    var focusQueryCount: Int { environment.focusQueries.count }
 
     func waitForReadCount(_ count: Int, sourceLocation: SourceLocation = #_sourceLocation) async {
         await environment.reader.waitForRequestCount(count, sourceLocation: sourceLocation)
@@ -240,9 +319,34 @@ private final class BorderHarness {
     func waitForEventCount(_ count: Int, sourceLocation: SourceLocation = #_sourceLocation) async {
         await output.waitForEventCount(count, sourceLocation: sourceLocation)
     }
+    func waitForFocusQueryCount(_ count: Int, sourceLocation: SourceLocation = #_sourceLocation) async {
+        await environment.focusQueries.waitForQueryCount(count, sourceLocation: sourceLocation)
+    }
+    func scriptFocus(_ keys: [FocusedBorderWindowKey?]) { environment.focusQueries.setScript(keys) }
+    func holdFocusQueries() { environment.focusQueries.setManual() }
+    func completeFocusQuery(_ index: Int, with key: FocusedBorderWindowKey?) {
+        environment.focusQueries.complete(index, with: key)
+    }
     func completeRead(_ index: Int, _ rect: Rect?) { environment.reader.complete(index, with: rect) }
     func failRead(_ index: Int, error: any Error = AXReadFailure.failed) { environment.reader.fail(index, error: error) }
-    func cleanup() { environment.reader.failAllPending() }
+    func cleanup() {
+        if scheduler.isSuspended {
+            scheduler.overviewChanged(isActive: true)
+        }
+        environment.reader.failAllPending()
+        environment.focusQueries.close()
+    }
+    func waitUntilNotSuspended(sourceLocation: SourceLocation = #_sourceLocation) async {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(2)
+        while scheduler.isSuspended {
+            if clock.now >= deadline {
+                Issue.record("Timed out waiting for scheduler to leave suspended state", sourceLocation: sourceLocation)
+                return
+            }
+            await Task.yield()
+        }
+    }
 
     func drain() async {
         for _ in 0 ..< 16 {
@@ -895,5 +999,472 @@ struct FocusedBorderSchedulerTest {
         await h.drain()
         #expect(h.reads.count == 1)
         #expect(h.events == [showA])
+    }
+
+    @Test func overviewEnterHidesImmediatelyAndBlocksRefreshUntilExit() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let b = h.window(native: 11)
+        let rect1 = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+        let rect2 = Rect(topLeftX: 20, topLeftY: 20, width: 400, height: 300)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rect1)
+        await h.waitForEventCount(1)
+
+        h.scheduler.overviewChanged(isActive: true)
+        await h.waitForEventCount(2)
+        #expect(h.events == [
+            .show(windowNumber: 10, frame: appKitFrame(rect1), style: defaultBorderStyle),
+            .hide,
+        ])
+        #expect(h.scheduler.isSuspended)
+
+        let staleQuery = h.scheduler.beginFocusQuery()
+        let staleCorrection = h.scheduler.beginCorrection()
+        h.scheduler.geometryChanged(a.key)
+        h.scheduler.focusConfirmed(b.key)
+        h.scheduler.invalidate(a.key)
+        h.scheduler.invalidateAll()
+        h.scheduler.completeFocusQuery(staleQuery, key: b.key)
+        h.scheduler.completeCorrection(staleCorrection, nativeFocused: a.key)
+        await h.drain()
+        #expect(h.events.count == 2)
+        #expect(h.reads.count == 1)
+        #expect(h.focusQueryCount == 0)
+
+        h.scriptFocus([a.key, a.key])
+        h.scheduler.overviewChanged(isActive: false)
+        await h.waitForReadCount(2)
+        #expect(h.focusQueryCount == 2)
+        #expect(!h.scheduler.isSuspended)
+        h.completeRead(1, rect2)
+        await h.waitForEventCount(3)
+        #expect(h.events.last == .showWithFadeIn(windowNumber: 10, frame: appKitFrame(rect2), style: defaultBorderStyle))
+
+        h.scheduler.geometryChanged(a.key)
+        await h.waitForReadCount(3)
+        h.completeRead(2, rect1)
+        await h.waitForEventCount(4)
+        #expect(h.events.last == .show(windowNumber: 10, frame: appKitFrame(rect1), style: defaultBorderStyle))
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(4)
+        h.completeRead(3, rect2)
+        await h.waitForEventCount(5)
+        #expect(h.events.last == .show(windowNumber: 10, frame: appKitFrame(rect2), style: defaultBorderStyle))
+    }
+
+    @Test func overviewExitRequiresTwoMatchingNativeFocusChecks() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let rect1 = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+        let rect2 = Rect(topLeftX: 30, topLeftY: 40, width: 500, height: 350)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rect1)
+        await h.waitForEventCount(1)
+
+        h.holdFocusQueries()
+        h.scheduler.overviewChanged(isActive: true)
+        await h.waitForEventCount(2)
+        h.scheduler.overviewChanged(isActive: false)
+        await h.waitForFocusQueryCount(1)
+
+        // One native focus sample is not enough to bring the border back.
+        h.completeFocusQuery(0, with: a.key)
+        await h.drain()
+        #expect(h.reads.count == 1)
+        #expect(h.events.count == 2)
+
+        // The matching second sample confirms stable focus.
+        await h.waitForFocusQueryCount(2)
+        h.completeFocusQuery(1, with: a.key)
+        await h.waitForReadCount(2)
+        h.completeRead(1, rect2)
+        await h.waitForEventCount(3)
+        #expect(h.events.last == .showWithFadeIn(windowNumber: 10, frame: appKitFrame(rect2), style: defaultBorderStyle))
+        #expect(h.focusQueryCount == 2)
+    }
+
+    @Test func overviewExitUsesFocusChangedDuringOverview() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let b = h.window(pid: 2, native: 20)
+        let rectA = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+        let rectB = Rect(topLeftX: 20, topLeftY: 20, width: 400, height: 300)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rectA)
+        await h.waitForEventCount(1)
+
+        h.scheduler.overviewChanged(isActive: true)
+        await h.waitForEventCount(2)
+        h.environment.frontmostPid = 2
+        h.scriptFocus([b.key, b.key])
+        h.scheduler.overviewChanged(isActive: false)
+
+        await h.waitForReadCount(2)
+        #expect(h.reads.map(\.key) == [a.key, b.key])
+        #expect(h.focusQueryCount == 2)
+        h.completeRead(1, rectB)
+        await h.waitForEventCount(3)
+        #expect(h.events.last == .showWithFadeIn(windowNumber: 20, frame: appKitFrame(rectB), style: defaultBorderStyle))
+    }
+
+    @Test func overviewExitRetriesWhenFocusChangesThenStabilizes() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let b = h.window(native: 11)
+        let rectA = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+        let rectB = Rect(topLeftX: 20, topLeftY: 20, width: 400, height: 300)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rectA)
+        await h.waitForEventCount(1)
+
+        h.holdFocusQueries()
+        h.scheduler.overviewChanged(isActive: true)
+        await h.waitForEventCount(2)
+        h.scheduler.overviewChanged(isActive: false)
+        await h.waitForFocusQueryCount(1)
+        h.completeFocusQuery(0, with: a.key)
+        await h.waitForFocusQueryCount(2)
+        h.completeFocusQuery(1, with: b.key)
+        await h.waitForFocusQueryCount(3)
+        h.completeFocusQuery(2, with: b.key)
+
+        await h.waitForReadCount(2)
+        #expect(h.reads.map(\.key) == [a.key, b.key])
+        #expect(h.focusQueryCount == 3)
+        h.completeRead(1, rectB)
+        await h.waitForEventCount(3)
+        #expect(h.events.last == .showWithFadeIn(windowNumber: 11, frame: appKitFrame(rectB), style: defaultBorderStyle))
+    }
+
+    @Test func overviewExitKeepsCheckingTransientNilFocusUntilBudget() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let rect = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rect)
+        await h.waitForEventCount(1)
+
+        h.scheduler.overviewChanged(isActive: true)
+        await h.waitForEventCount(2)
+        h.scriptFocus([nil, nil, a.key, a.key])
+        h.scheduler.overviewChanged(isActive: false)
+
+        await h.waitForFocusQueryCount(4)
+        await h.waitForReadCount(2)
+        #expect(h.focusQueryCount == 4)
+        h.completeRead(1, rect)
+        await h.waitForEventCount(3)
+        #expect(h.events.last == .showWithFadeIn(windowNumber: 10, frame: appKitFrame(rect), style: defaultBorderStyle))
+    }
+
+    @Test func overviewExitRetryLimitStopsWithoutShowingUnstableWindow() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let b = h.window(native: 11)
+        let rectA = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+        let rectA2 = Rect(topLeftX: 20, topLeftY: 20, width: 400, height: 300)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rectA)
+        await h.waitForEventCount(1)
+
+        h.scheduler.overviewChanged(isActive: true)
+        await h.waitForEventCount(2)
+        h.scriptFocus([a.key, b.key, a.key, b.key, a.key, b.key])
+        h.scheduler.overviewChanged(isActive: false)
+
+        await h.waitForFocusQueryCount(4)
+        await h.waitUntilNotSuspended()
+        _ = try? await Task.sleep(for: .milliseconds(20))
+        #expect(h.focusQueryCount == 4)
+        #expect(h.reads.count == 1)
+        #expect(h.events == [
+            .show(windowNumber: 10, frame: appKitFrame(rectA), style: defaultBorderStyle),
+            .hide,
+        ])
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(2)
+        h.completeRead(1, rectA2)
+        await h.waitForEventCount(3)
+        #expect(h.events.last == .show(windowNumber: 10, frame: appKitFrame(rectA2), style: defaultBorderStyle))
+    }
+
+    @Test func overviewExitWithoutAnyConfiguredBorderDoesNotQueryFocus() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let rect = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+        h.environment.hasAnyFocusedBorder = false
+
+        h.scheduler.overviewChanged(isActive: true)
+        h.scheduler.overviewChanged(isActive: false)
+        await h.drain()
+        _ = try? await Task.sleep(for: .milliseconds(20))
+        #expect(h.focusQueryCount == 0)
+        #expect(h.reads.isEmpty)
+        #expect(h.events.isEmpty)
+
+        h.environment.hasAnyFocusedBorder = true
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rect)
+        await h.waitForEventCount(1)
+        #expect(h.events == [.show(windowNumber: 10, frame: appKitFrame(rect), style: defaultBorderStyle)])
+        #expect(h.focusQueryCount == 0)
+    }
+
+    @Test func overviewExitWithNoMatchingWindowStaysHiddenAndLaterFocusDoesNotFade() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let noStyle = h.window(native: 12, style: nil)
+        let d = h.window(native: 13)
+        let rectA = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+        let rectD = Rect(topLeftX: 30, topLeftY: 40, width: 500, height: 350)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rectA)
+        await h.waitForEventCount(1)
+
+        h.holdFocusQueries()
+        h.scheduler.overviewChanged(isActive: true)
+        await h.waitForEventCount(2)
+        h.scheduler.overviewChanged(isActive: false)
+        await h.waitForFocusQueryCount(1)
+        h.completeFocusQuery(0, with: noStyle.key)
+        await h.waitForFocusQueryCount(2)
+        h.completeFocusQuery(1, with: noStyle.key)
+        await h.waitUntilNotSuspended()
+        #expect(h.reads.count == 1)
+        #expect(h.events.count == 2)
+
+        h.scheduler.focusConfirmed(d.key)
+        await h.waitForReadCount(2)
+        h.completeRead(1, rectD)
+        await h.waitForEventCount(3)
+        #expect(h.events.last == .show(windowNumber: 13, frame: appKitFrame(rectD), style: defaultBorderStyle))
+    }
+
+    @Test func overviewExitWithNilFocusStaysHiddenAfterBudget() async {
+        let h = BorderHarness(focusRecheckInterval: .milliseconds(1), maxFocusChecks: 2)
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let rect = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+
+        h.scriptFocus([nil, nil])
+        h.scheduler.overviewChanged(isActive: true)
+        h.scheduler.overviewChanged(isActive: false)
+        await h.waitForFocusQueryCount(2)
+        await h.waitUntilNotSuspended()
+        #expect(h.focusQueryCount == 2)
+        #expect(h.reads.isEmpty)
+        #expect(h.events.isEmpty)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rect)
+        await h.waitForEventCount(1)
+        #expect(h.events.last == .show(windowNumber: 10, frame: appKitFrame(rect), style: defaultBorderStyle))
+    }
+
+    @Test func overviewReenterCancelsPendingRestoreAndNextExitStartsFresh() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let b = h.window(native: 11)
+        let rectA = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+        let rectB = Rect(topLeftX: 20, topLeftY: 20, width: 400, height: 300)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rectA)
+        await h.waitForEventCount(1)
+
+        h.holdFocusQueries()
+        h.scheduler.overviewChanged(isActive: true)
+        await h.waitForEventCount(2)
+        h.scheduler.overviewChanged(isActive: false)
+        await h.waitForFocusQueryCount(1)
+
+        h.scheduler.overviewChanged(isActive: true)
+        h.completeFocusQuery(0, with: a.key)
+        await h.drain()
+        #expect(h.reads.count == 1)
+        #expect(h.events.count == 2)
+
+        h.scheduler.overviewChanged(isActive: false)
+        await h.waitForFocusQueryCount(2)
+        h.completeFocusQuery(1, with: b.key)
+        await h.waitForFocusQueryCount(3)
+        h.completeFocusQuery(2, with: b.key)
+        await h.waitForReadCount(2)
+        h.completeRead(1, rectB)
+        await h.waitForEventCount(3)
+        #expect(h.events.last == .showWithFadeIn(windowNumber: 11, frame: appKitFrame(rectB), style: defaultBorderStyle))
+        #expect(h.focusQueryCount == 3)
+    }
+
+    @Test func overviewReenterDuringFocusRecheckIntervalCancelsRestore() async {
+        let h = BorderHarness(focusRecheckInterval: .seconds(60), maxFocusChecks: 4)
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let rect = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rect)
+        await h.waitForEventCount(1)
+
+        h.scriptFocus([a.key, a.key])
+        h.scheduler.overviewChanged(isActive: true)
+        await h.waitForEventCount(2)
+        h.scheduler.overviewChanged(isActive: false)
+        await h.waitForFocusQueryCount(1)
+        h.scheduler.overviewChanged(isActive: true)
+        await h.drain()
+        #expect(h.focusQueryCount == 1)
+        #expect(h.reads.count == 1)
+        #expect(h.events.count == 2)
+    }
+
+    @Test func overviewResumeDiscardsFocusQueriesAndCorrectionsFromBeforeBoundaries() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10, globalFocused: true)
+        let b = h.window(native: 11, globalFocused: true)
+        let rectA = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+        let rectB = Rect(topLeftX: 20, topLeftY: 20, width: 400, height: 300)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rectA)
+        await h.waitForEventCount(1)
+
+        let staleQuery = h.scheduler.beginFocusQuery()
+        let staleCorrection = h.scheduler.beginCorrection()
+        h.scheduler.overviewChanged(isActive: true)
+        await h.waitForEventCount(2)
+        let pausedCorrection = h.scheduler.beginCorrection()
+        let pausedQuery = h.scheduler.beginFocusQuery()
+
+        h.scriptFocus([b.key, b.key])
+        h.scheduler.overviewChanged(isActive: false)
+        await h.waitForReadCount(2)
+        h.completeRead(1, rectB)
+        await h.waitForEventCount(3)
+        #expect(h.events.last == .showWithFadeIn(windowNumber: 11, frame: appKitFrame(rectB), style: defaultBorderStyle))
+
+        h.scheduler.completeFocusQuery(staleQuery, key: a.key)
+        h.scheduler.completeFocusQuery(pausedQuery, key: a.key)
+        h.scheduler.completeCorrection(staleCorrection, nativeFocused: a.key)
+        h.scheduler.completeCorrection(pausedCorrection, nativeFocused: a.key)
+        await h.drain()
+        #expect(h.events.count == 3)
+        #expect(h.reads.count == 2)
+    }
+
+    @Test func overviewDiscardsStaleGeometryReadAcrossPause() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let rect1 = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+        let rect2 = Rect(topLeftX: 20, topLeftY: 20, width: 400, height: 300)
+        let staleRect = Rect(topLeftX: 50, topLeftY: 60, width: 600, height: 400)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rect1)
+        await h.waitForEventCount(1)
+
+        h.scheduler.geometryChanged(a.key)
+        await h.waitForReadCount(2)
+
+        h.scheduler.overviewChanged(isActive: true)
+        await h.waitForEventCount(2)
+        h.scriptFocus([a.key, a.key])
+        h.scheduler.overviewChanged(isActive: false)
+        await h.waitForReadCount(3)
+
+        h.completeRead(1, staleRect)
+        await h.drain()
+        #expect(h.events.count == 2)
+        #expect(h.events.last == .hide)
+
+        h.completeRead(2, rect2)
+        await h.waitForEventCount(3)
+        #expect(h.events.last == .showWithFadeIn(windowNumber: 10, frame: appKitFrame(rect2), style: defaultBorderStyle))
+        #expect(h.reads.count == 3)
+    }
+
+    @Test func overviewRepeatedEventsAreIdempotent() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let rect = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+
+        h.scheduler.overviewChanged(isActive: false)
+        h.scheduler.overviewChanged(isActive: false)
+        await h.drain()
+        #expect(h.focusQueryCount == 0)
+        #expect(h.events.isEmpty)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rect)
+        await h.waitForEventCount(1)
+
+        h.scriptFocus([a.key, a.key, a.key, a.key])
+        h.scheduler.overviewChanged(isActive: true)
+        h.scheduler.overviewChanged(isActive: true)
+        await h.waitForEventCount(2)
+        #expect(h.events == [
+            .show(windowNumber: 10, frame: appKitFrame(rect), style: defaultBorderStyle),
+            .hide,
+        ])
+
+        h.scheduler.overviewChanged(isActive: false)
+        h.scheduler.overviewChanged(isActive: false)
+        await h.waitForReadCount(2)
+        h.completeRead(1, rect)
+        await h.waitForEventCount(3)
+        await h.drain()
+        #expect(h.focusQueryCount == 2)
+        #expect(h.events.count == 3)
+        #expect(h.events.last == .showWithFadeIn(windowNumber: 10, frame: appKitFrame(rect), style: defaultBorderStyle))
+    }
+
+    @Test func normalFocusPathDoesNotQueryOverviewFocusStability() async {
+        let h = BorderHarness()
+        defer { h.cleanup() }
+        let a = h.window(native: 10)
+        let rect = Rect(topLeftX: 10, topLeftY: 10, width: 300, height: 200)
+
+        h.scheduler.focusConfirmed(a.key)
+        await h.waitForReadCount(1)
+        h.completeRead(0, rect)
+        await h.waitForEventCount(1)
+        #expect(h.focusQueryCount == 0)
+        #expect(h.events == [.show(windowNumber: 10, frame: appKitFrame(rect), style: defaultBorderStyle)])
     }
 }

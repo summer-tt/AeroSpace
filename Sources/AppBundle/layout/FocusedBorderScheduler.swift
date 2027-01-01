@@ -28,15 +28,17 @@ struct FocusedBorderFocusToken: Sendable {
 @MainActor
 protocol FocusedBorderSchedulerEnvironment: AnyObject {
     var isEnabled: Bool { get }
+    var hasAnyFocusedBorder: Bool { get }
     var frontmostPid: Int32? { get }
     var mainMonitorHeight: CGFloat { get }
     func window(for key: FocusedBorderWindowKey) -> FocusedBorderWindowState?
+    func queryFocusedWindowKey() async -> FocusedBorderWindowKey?
     func readAxRect(of state: FocusedBorderWindowState) async throws -> Rect?
 }
 
 @MainActor
 protocol FocusedBorderOutput: AnyObject {
-    func show(windowNumber: Int, frame: CGRect, style: FocusedBorderConfig)
+    func show(windowNumber: Int, frame: CGRect, style: FocusedBorderConfig, fadeIn: Bool)
     func hide()
 }
 
@@ -46,10 +48,13 @@ final class FocusedBorderScheduler {
         let key: FocusedBorderWindowKey
         var state: FocusedBorderWindowState
         var pendingGeometry = false
+        var pendingFadeIn = false
     }
 
     private let environment: any FocusedBorderSchedulerEnvironment
     private let output: any FocusedBorderOutput
+    private let focusRecheckInterval: Duration
+    private let maxFocusChecks: Int
 
     private var target: Target?
     private var isShown = false
@@ -61,25 +66,67 @@ final class FocusedBorderScheduler {
     private var latestFocusQuerySequence: UInt64?
     private var queryBarrier: UInt64 = 0
 
-    init(environment: any FocusedBorderSchedulerEnvironment, output: any FocusedBorderOutput) {
+    private var isOverviewActive = false
+    private var isRestoring = false
+    private var restoreGeneration: UInt64 = 0
+    private var restoreTask: Task<Void, Never>?
+
+    var isSuspended: Bool { isOverviewActive || isRestoring }
+
+    init(
+        environment: any FocusedBorderSchedulerEnvironment,
+        output: any FocusedBorderOutput,
+        focusRecheckInterval: Duration = .milliseconds(50),
+        maxFocusChecks: Int = 4,
+    ) {
         self.environment = environment
         self.output = output
+        self.focusRecheckInterval = focusRecheckInterval
+        self.maxFocusChecks = max(2, maxFocusChecks)
+    }
+
+    // Overview boundaries invalidate in-flight focus queries, corrections, and geometry reads.
+    // Repeated notifications are ignored so enter and exit events stay idempotent.
+    @discardableResult
+    func overviewChanged(isActive: Bool) -> Bool {
+        if isActive {
+            guard !isOverviewActive else { return false }
+            isOverviewActive = true
+            cancelRestore()
+            invalidateState()
+            return true
+        } else {
+            guard isOverviewActive else { return false }
+            isOverviewActive = false
+            cancelRestore()
+            invalidateState()
+            if environment.isEnabled, environment.hasAnyFocusedBorder {
+                startRestore()
+            }
+            return true
+        }
     }
 
     func beginFocusQuery() -> FocusedBorderFocusToken {
         nextSequence &+= 1
+        let token = FocusedBorderFocusToken(sequence: nextSequence)
+        guard !isSuspended else { return token }
         activeCorrection = nil
         latestFocusQuerySequence = nextSequence
-        return FocusedBorderFocusToken(sequence: nextSequence)
+        return token
     }
 
     func completeFocusQuery(_ token: FocusedBorderFocusToken, key: FocusedBorderWindowKey?) {
-        guard token.sequence == latestFocusQuerySequence, token.sequence > queryBarrier else { return }
+        guard !isSuspended,
+              token.sequence == latestFocusQuerySequence,
+              token.sequence > queryBarrier
+        else { return }
         latestFocusQuerySequence = nil
         applyFocus(key)
     }
 
     func focusConfirmed(_ key: FocusedBorderWindowKey?) {
+        guard !isSuspended else { return }
         guard environment.isEnabled else {
             invalidateAll()
             return
@@ -90,6 +137,7 @@ final class FocusedBorderScheduler {
     }
 
     func geometryChanged(_ key: FocusedBorderWindowKey) {
+        guard !isSuspended else { return }
         guard environment.isEnabled else {
             invalidateAll()
             return
@@ -127,12 +175,13 @@ final class FocusedBorderScheduler {
     func beginCorrection() -> FocusedBorderCorrectionToken {
         nextSequence &+= 1
         let token = FocusedBorderCorrectionToken(sequence: nextSequence)
+        guard !isSuspended else { return token }
         activeCorrection = token
         return token
     }
 
     func completeCorrection(_ token: FocusedBorderCorrectionToken, nativeFocused: FocusedBorderWindowKey?) {
-        guard activeCorrection == token else { return }
+        guard !isSuspended, activeCorrection == token else { return }
         activeCorrection = nil
         queryBarrier = max(queryBarrier, token.sequence)
         guard environment.isEnabled else {
@@ -149,7 +198,58 @@ final class FocusedBorderScheduler {
         applyConfirmed(state)
     }
 
-    private func applyFocus(_ key: FocusedBorderWindowKey?) {
+    private func cancelRestore() {
+        restoreGeneration &+= 1
+        restoreTask?.cancel()
+        restoreTask = nil
+        isRestoring = false
+    }
+
+    private func startRestore() {
+        restoreGeneration &+= 1
+        let generation = restoreGeneration
+        isRestoring = true
+        restoreTask = Task.startUnstructured { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runRestore(generation: generation)
+        }
+    }
+
+    private func isCurrentRestore(_ generation: UInt64) -> Bool {
+        isRestoring && restoreGeneration == generation && !isOverviewActive && environment.isEnabled &&
+            environment.hasAnyFocusedBorder && !Task.isCancelled
+    }
+
+    private func runRestore(generation: UInt64) async {
+        defer {
+            if restoreGeneration == generation {
+                isRestoring = false
+                restoreTask = nil
+            }
+        }
+        // Two matching non-nil samples confirm native focus. Consecutive nil samples may still be a Dock
+        // transition, so only the retry budget ends the restore; without a confirmed window the border stays hidden.
+        var previousKey: FocusedBorderWindowKey?
+        for check in 0 ..< maxFocusChecks {
+            if check > 0 {
+                do {
+                    try await Task.sleep(for: focusRecheckInterval)
+                } catch {
+                    return
+                }
+            }
+            guard isCurrentRestore(generation) else { return }
+            let key = await environment.queryFocusedWindowKey()
+            guard isCurrentRestore(generation) else { return }
+            if let key, key == previousKey {
+                applyFocus(key, fadeIn: true)
+                return
+            }
+            previousKey = key
+        }
+    }
+
+    private func applyFocus(_ key: FocusedBorderWindowKey?, fadeIn: Bool = false) {
         guard environment.isEnabled else {
             invalidateAll()
             return
@@ -163,12 +263,15 @@ final class FocusedBorderScheduler {
             clearTarget()
             return
         }
-        applyConfirmed(state)
+        applyConfirmed(state, fadeIn: fadeIn)
     }
 
-    private func applyConfirmed(_ state: FocusedBorderWindowState) {
+    private func applyConfirmed(_ state: FocusedBorderWindowState, fadeIn: Bool = false) {
         if let target, sameIdentity(target.state, state) {
             self.target?.state = state
+            if fadeIn, !isShown {
+                self.target?.pendingFadeIn = true
+            }
             if activeReadID != nil {
                 self.target?.pendingGeometry = true
             } else {
@@ -178,7 +281,7 @@ final class FocusedBorderScheduler {
             return
         }
         clearTarget()
-        target = Target(key: state.key, state: state)
+        target = Target(key: state.key, state: state, pendingFadeIn: fadeIn)
         startRead(for: state)
     }
 
@@ -231,7 +334,9 @@ final class FocusedBorderScheduler {
                         width: rect.width,
                         height: rect.height,
                     )
-                    output.show(windowNumber: Int(key.nativeWindowId), frame: frame, style: style)
+                    let fadeIn = self.target?.pendingFadeIn == true
+                    if fadeIn { self.target?.pendingFadeIn = false }
+                    output.show(windowNumber: Int(key.nativeWindowId), frame: frame, style: style, fadeIn: fadeIn)
                     isShown = true
                 } else {
                     hideIfShown()

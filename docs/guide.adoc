@@ -795,6 +795,9 @@ Omit `app-bundle-id` to match all applications on this workspace. Otherwise the 
 `color` accepts an sRGB `#RRGGBB` string and `width` accepts 1 to 32 whole points. The example shows their defaults.
 The rounded border draws outside the window and passes clicks through. It does not reserve space or change gaps.
 If the available gap is smaller than the width, the border may overlap adjacent windows or be clipped at the screen edge.
+When the Dock signals Mission Control or App Exposé, AeroSpace hides the border until the overview closes.
+The border then fades in around the newly confirmed focused window if it matches the configuration.
+Reduce Motion skips the fade. If the Dock notifications are unavailable, ordinary border tracking continues.
 Run `aerospace reload-config` to apply changes. Remove the table or set `enabled = false` to turn it off.
 
 ==== Tile selected windows on detection

@@ -5,6 +5,11 @@ import Common
 private var activeRefreshTask: Task<(), any Error>? = nil
 
 @MainActor
+private var delayedDisplayRefreshTask: Task<(), any Error>? = nil
+
+private let displayRefreshDelay: Duration = .seconds(1)
+
+@MainActor
 func scheduleCancellableCompleteRefreshSession(
     _ event: RefreshSessionEvent,
     optimisticallyPreLayoutWorkspaces: Bool = false,
@@ -23,6 +28,18 @@ func scheduleCancellableCompleteRefreshSession(
 }
 
 @MainActor
+func scheduleDisplayChangeRefresh(_ event: RefreshSessionEvent) {
+    guard TrayMenuModel.shared.isEnabled else { return }
+    scheduleCancellableCompleteRefreshSession(event, optimisticallyPreLayoutWorkspaces: true)
+    delayedDisplayRefreshTask?.cancel()
+    delayedDisplayRefreshTask = Task.startUnstructured { @MainActor in
+        try await Task.sleep(for: displayRefreshDelay)
+        guard TrayMenuModel.shared.isEnabled else { return }
+        scheduleCancellableCompleteRefreshSession(event, optimisticallyPreLayoutWorkspaces: true)
+    }
+}
+
+@MainActor
 func runHeavyCompleteRefreshSession(
     _ event: RefreshSessionEvent,
     assumeCancellable: Bool,
@@ -37,6 +54,7 @@ func runHeavyCompleteRefreshSession(
         try await $refreshSessionEvent.withValue(event) {
             let nativeFocused = try await getNativeFocusedWindow(.cancellable)
             if let nativeFocused { try await debugWindowsIfRecording(nativeFocused, .cancellable) }
+            gcMonitors()
             updateFocusCache(nativeFocused)
 
             if shouldLayoutWorkspaces && optimisticallyPreLayoutWorkspaces { try await layoutWorkspaces() }
@@ -71,11 +89,13 @@ func runLightSession<T>(
     return try await $refreshSessionEvent.withValue(event) {
         let nativeFocused = try await getNativeFocusedWindow(.cancellable)
         if let nativeFocused { try await debugWindowsIfRecording(nativeFocused, .cancellable) }
+        gcMonitors()
         updateFocusCache(nativeFocused)
         let focusBefore = globalFocus.windowOrNil
 
         await refreshModel_nonCancellable()
         let result = try await body()
+        gcMonitors()
         await refreshModel_nonCancellable()
 
         let focusAfter = globalFocus.windowOrNil
@@ -169,6 +189,8 @@ enum OptimalHideCorner {
 
 @MainActor
 private func layoutWorkspaces() async throws {
+    let monitors = Monitor.all.map(\.info).sortedBy { $0.monitorAppKitNsScreenScreensId }
+    guard !monitors.isEmpty, !globalUnsortedMonitorInfos.isEmpty else { return }
     if !TrayMenuModel.shared.isEnabled {
         for workspace in Workspace.all {
             workspace.allLeafWindowsRecursive.forEach { ($0 as! MacWindow).unhideFromCorner() } // todo as!
@@ -176,7 +198,6 @@ private func layoutWorkspaces() async throws {
         }
         return
     }
-    let monitors = globalUnsortedMonitorInfos
     var monitorToOptimalHideCorner: [Point: OptimalHideCorner] = [:]
     for monitor in monitors {
         let xOff = monitor.width * 0.1
